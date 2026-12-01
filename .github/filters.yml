@@ -49,6 +49,7 @@ core:
   - "src/watchdog/version.py"
   - "src/watchdog/observers/__init__.py"
   - "src/watchdog/observers/api.py"
+  - "src/watchdog/observers/async_api.py"
   - "src/watchdog/observers/polling.py"
   - "src/watchdog/utils/__init__.py"
   - "src/watchdog/utils/backwards_compat.py"

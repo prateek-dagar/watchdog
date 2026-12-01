@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import asyncio
 import logging
+import queue
 import threading
 import time
 from pathlib import Path
@@ -13,14 +15,17 @@ import pytest
 from watchdog.events import (
     DirModifiedEvent,
     EventsLostEvent,
+    FileCreatedEvent,
     FileModifiedEvent,
     FileMovedEvent,
     FileOpenedEvent,
+    FileSystemEvent,
     FileSystemEventHandler,
     LoggingEventHandler,
     PatternMatchingEventHandler,
 )
-from watchdog.observers.api import BaseObserver, EventDispatcher, EventEmitter, EventQueue, ObservedWatch
+from watchdog.observers.api import BaseObserver, EventDispatcher, EventEmitter, EventQueue, EventSink, ObservedWatch
+from watchdog.observers.polling import PollingEmitter
 
 if TYPE_CHECKING:
     from watchdog.utils import Seconds
@@ -736,7 +741,10 @@ def test_emitter_exception_and_exit_hook(monkeypatch: pytest.MonkeyPatch) -> Non
 
     class RecordingObserver(BaseObserver):
         def _on_emitter_exit(self, emitter: EventEmitter, exc: Exception | None) -> None:
-            recorded.append((emitter, exc))
+            # Acquiring self._lock during emitter exit must not ABBA-deadlock with unschedule().
+            with self._lock:
+                recorded.append((emitter, exc))
+            super()._on_emitter_exit(emitter, exc)
             exited.set()
 
     observer = RecordingObserver(FailingEmitter, timeout=0.05)
@@ -751,3 +759,76 @@ def test_emitter_exception_and_exit_hook(monkeypatch: pytest.MonkeyPatch) -> Non
     finally:
         observer.stop()
         observer.join(timeout=2.0)
+
+    # Normal unschedule() must also release self._lock before joining the emitter.
+    callback_done = threading.Event()
+
+    class ExitLockObserver(BaseObserver):
+        def _on_emitter_exit(self, emitter: EventEmitter, exc: Exception | None) -> None:
+            super()._on_emitter_exit(emitter, exc)
+            with self._lock:
+                callback_done.set()
+
+    unsched_obs = ExitLockObserver(_IdleEmitter, timeout=0.05)
+    watch = unsched_obs.schedule(FileSystemEventHandler(), "/path/unsched")
+    unsched_obs.start()
+    try:
+        unsched_obs.unschedule(watch)
+        assert callback_done.is_set()
+    finally:
+        unsched_obs.stop()
+        unsched_obs.join(timeout=2.0)
+
+
+def test_emitter_accepts_custom_event_sink() -> None:
+    """EventEmitter only relies on EventSink.put() and works with minimal or stdlib sinks."""
+    received: list[tuple[FileSystemEvent, ObservedWatch]] = []
+
+    class RecordingSink:
+        def put(self, item: tuple[FileSystemEvent, ObservedWatch], /) -> None:
+            received.append(item)
+
+    watch = ObservedWatch("/path", recursive=False)
+    sink: EventSink = RecordingSink()
+    emitter = EventEmitter(sink, watch, event_filter=[FileCreatedEvent])
+    created = FileCreatedEvent("/path/a")
+    emitter.queue_event(created)
+    emitter.queue_event(FileModifiedEvent("/path/a"))
+    assert received == [(created, watch)]
+
+    simple: queue.SimpleQueue[tuple[FileSystemEvent, ObservedWatch]] = queue.SimpleQueue()
+    simple_emitter = EventEmitter(simple, watch)
+    simple_emitter.queue_event(created)
+    assert simple.get_nowait() == (created, watch)
+
+
+def test_emitter_asyncio_event_sink(tmp_path: Path) -> None:
+    """EventSink enables forwarding emitter events cleanly into an asyncio event loop."""
+
+    async def main() -> FileCreatedEvent:
+        loop = asyncio.get_running_loop()
+        async_queue: asyncio.Queue[tuple[FileSystemEvent, ObservedWatch]] = asyncio.Queue()
+
+        class AsyncioSink:
+            def put(self, item: tuple[FileSystemEvent, ObservedWatch], /) -> None:
+                # Unbounded asyncio.Queue avoids QueueFull inside the event-loop callback.
+                loop.call_soon_threadsafe(async_queue.put_nowait, item)
+
+        watch = ObservedWatch(tmp_path, recursive=False)
+        emitter = PollingEmitter(AsyncioSink(), watch, timeout=0.05)
+        emitter.start()
+        try:
+            target = tmp_path / "async_created.txt"
+            target.write_text("hello", encoding="utf-8")
+            async with asyncio.timeout(5.0):
+                while True:
+                    event, event_watch = await async_queue.get()
+                    if isinstance(event, FileCreatedEvent) and event.src_path == str(target):
+                        assert event_watch == watch
+                        return event
+        finally:
+            emitter.stop()
+            emitter.join(timeout=2.0)
+
+    event = asyncio.run(main())
+    assert event.src_path == str(tmp_path / "async_created.txt")

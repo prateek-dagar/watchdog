@@ -11,6 +11,7 @@ API Reference
 
    api/events
    api/observers_api
+   api/observers_async
    api/observers
    api/observers_polling
    api/utils

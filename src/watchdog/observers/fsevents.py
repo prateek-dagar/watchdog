@@ -38,7 +38,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from watchdog.events import FileSystemEvent, FileSystemEventHandler
-    from watchdog.observers.api import EventQueue, ObservedWatch
+    from watchdog.observers.api import EventSink, ObservedWatch
     from watchdog.utils import Seconds
 
 
@@ -90,7 +90,7 @@ class FSEventsEmitter(EventEmitter):
 
     def __init__(
         self,
-        event_queue: EventQueue,
+        event_queue: EventSink,
         watch: ObservedWatch,
         *,
         timeout: Seconds = DEFAULT_EMITTER_TIMEOUT,

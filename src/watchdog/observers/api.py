@@ -7,7 +7,7 @@ import queue
 import threading
 from collections import defaultdict
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Protocol
 
 from watchdog.events import FileSystemMovedEvent
 from watchdog.utils import BaseThread
@@ -15,7 +15,7 @@ from watchdog.utils.bricks import _EMPTY, SkipRepeatsQueue
 
 if TYPE_CHECKING:
     import types
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterator
     from typing import Any, Self
 
     from watchdog.events import FileSystemEvent, FileSystemEventHandler
@@ -39,6 +39,22 @@ class _DrainSentinel:
     def __init__(self) -> None:
         self.done_event = threading.Event()
         self.completed = False
+
+
+class EventSink(Protocol):
+    """Consumer endpoint receiving ``(event, watch)`` pairs from an :class:`EventEmitter`.
+
+    Any object providing ``put((event, watch))`` — including :class:`EventQueue`,
+    :class:`queue.Queue`, :class:`queue.SimpleQueue`, or an asyncio bridge —
+    satisfies this protocol without subclassing.
+
+    ``put()`` is called synchronously on the emitter thread; an async adapter may
+    schedule delivery onto its event loop, so returning from ``put()`` does not
+    guarantee the event has already been consumed, and backpressure/error policy
+    is left to the sink.
+    """
+
+    def put(self, item: tuple[FileSystemEvent, ObservedWatch], /) -> None: ...
 
 
 class EventQueue(SkipRepeatsQueue):
@@ -157,9 +173,9 @@ class EventEmitter(BaseThread):
     that generate events and populate a queue with them.
 
     :param event_queue:
-        The event queue to populate with generated events.
+        The event sink or queue to populate with generated events.
     :type event_queue:
-        :class:`EventQueue`
+        :class:`EventSink`
     :param watch:
         The watch to observe and produce events for.
     :type watch:
@@ -176,7 +192,7 @@ class EventEmitter(BaseThread):
 
     def __init__(
         self,
-        event_queue: EventQueue,
+        event_queue: EventSink,
         watch: ObservedWatch,
         *,
         timeout: Seconds = DEFAULT_EMITTER_TIMEOUT,
@@ -371,12 +387,45 @@ class BaseObserver(EventDispatcher):
         self._emitter_class = emitter_class
         self._emitter_kwargs = kwargs
         self._lock = threading.RLock()
+        # Leaf lock guarding _emitter_exit_callback only: unschedule() calls
+        # emitter.join() while holding self._lock, so _on_emitter_exit must never
+        # acquire self._lock or it will ABBA-deadlock with emitter exit notification.
+        self._exit_callback_lock = threading.Lock()
         self._watches: set[ObservedWatch] = set()
         self._handlers: defaultdict[ObservedWatch, set[FileSystemEventHandler]] = defaultdict(set)
         self._emitters: set[EventEmitter] = set()
         self._emitter_for_watch: dict[ObservedWatch, EventEmitter] = {}
+        self._event_sink: EventSink = self._event_queue
+        self._externally_managed = False
+        self._emitter_exit_callback: Callable[[EventEmitter, Exception | None], None] | None = None
         self._draining = False
         self._drain_completed: bool | None = None
+
+    def _set_external_sink(
+        self,
+        sink: EventSink,
+        on_emitter_exit: Callable[[EventEmitter, Exception | None], None] | None = None,
+    ) -> None:
+        """Route future emitters to ``sink`` and register an optional emitter-exit hook.
+
+        Used by :class:`~watchdog.observers.async_api.AsyncObserver` and
+        :func:`~watchdog.observers.async_api.awatch` to consume events directly on an
+        asyncio event loop without starting the :class:`EventDispatcher` thread.
+        """
+        with self._lock:
+            self._event_sink = sink
+            with self._exit_callback_lock:
+                self._emitter_exit_callback = on_emitter_exit
+
+    def _set_externally_managed(self, *, active: bool) -> None:
+        """Record whether emitter lifecycle is driven externally (without dispatcher thread)."""
+        with self._lock:
+            self._externally_managed = active
+
+    def _is_dispatching_active(self) -> bool:
+        """Return ``True`` if newly scheduled emitters should start immediately."""
+        with self._lock:
+            return self._externally_managed or (self.is_alive() and self.should_keep_running())
 
     def _on_emitter_exit(self, emitter: EventEmitter, exc: Exception | None) -> None:
         """Internal lifecycle hook called when an emitter thread exits.
@@ -386,6 +435,10 @@ class BaseObserver(EventDispatcher):
         """
         if exc is not None:
             logger.debug("Emitter for %r exited with exception: %r", emitter.watch, exc)
+        with self._exit_callback_lock:
+            callback = self._emitter_exit_callback
+        if callback is not None:
+            callback(emitter, exc)
 
     def _add_emitter(self, emitter: EventEmitter) -> None:
         emitter._on_exit = self._on_emitter_exit  # noqa: SLF001
@@ -406,13 +459,14 @@ class BaseObserver(EventDispatcher):
             with contextlib.suppress(RuntimeError):
                 emitter.join()
 
-    def _remove_emitter(self, emitter: EventEmitter) -> None:
+    def _detach_emitter(self, emitter: EventEmitter) -> None:
+        """Detach a single emitter; caller must hold ``self._lock``."""
         del self._emitter_for_watch[emitter.watch]
         self._emitters.remove(emitter)
-        if emitter.should_keep_running():
-            emitter.stop()
-        with contextlib.suppress(RuntimeError):
-            emitter.join()
+
+    def _remove_emitter(self, emitter: EventEmitter) -> None:
+        self._detach_emitter(emitter)
+        self._stop_and_join_emitters([emitter])
 
     def _detach_emitters(self) -> list[EventEmitter]:
         """Detach and return all emitters; caller must hold ``self._lock``."""
@@ -539,7 +593,7 @@ class BaseObserver(EventDispatcher):
             # If we don't have an emitter for this watch already, create it.
             if watch not in self._emitter_for_watch:
                 emitter = self._emitter_class(
-                    self.event_queue,
+                    self._event_sink,
                     watch,
                     timeout=self.timeout,
                     event_filter=event_filter,
@@ -549,7 +603,7 @@ class BaseObserver(EventDispatcher):
                 # immediate failure in run() always sees a registered emitter.
                 self._add_emitter(emitter)
                 try:
-                    if self.is_alive() and self.should_keep_running():
+                    if self._is_dispatching_active():
                         emitter.start()
                 except BaseException:
                     self._remove_emitter(emitter)
@@ -609,8 +663,11 @@ class BaseObserver(EventDispatcher):
         with self._lock:
             emitter = self._emitter_for_watch[watch]
             del self._handlers[watch]
-            self._remove_emitter(emitter)
+            self._detach_emitter(emitter)
             self._watches.remove(watch)
+        # Stop and join outside self._lock so emitter exit hooks/callbacks
+        # touching observer state cannot ABBA-deadlock with unschedule().
+        self._stop_and_join_emitters([emitter])
 
     def unschedule_all(self) -> None:
         """Unschedules all watches and detaches all associated event handlers."""
@@ -685,6 +742,49 @@ class BaseObserver(EventDispatcher):
     def on_thread_stop(self) -> None:
         self.unschedule_all()
 
+    @staticmethod
+    def _should_dispatch_event(watch: ObservedWatch, event: FileSystemEvent) -> bool:
+        """Apply single-file watch path matching when ``watch.is_file`` is set.
+
+        Shared by :meth:`dispatch_events` and async consumers so single-file watches
+        ignore sibling events consistently across sync and async APIs.
+        """
+        if not watch.is_file:
+            return True
+        target = watch.resolved_path
+        src_path = (
+            os.path.realpath(os.path.abspath(event.src_path))
+            if watch.follow_symlink
+            else os.path.abspath(event.src_path)
+        )
+        dest_path = None
+        if isinstance(event, FileSystemMovedEvent) and event.dest_path:
+            dest_path = (
+                os.path.realpath(os.path.abspath(event.dest_path))
+                if watch.follow_symlink
+                else os.path.abspath(event.dest_path)
+            )
+        return src_path == target or dest_path == target
+
+    def _iter_active_handlers(self, watch: ObservedWatch) -> Iterator[FileSystemEventHandler]:
+        """Yield handlers still registered for ``watch``, checking activity per handler."""
+        # To allow unschedule/stop and safe removal of event handlers
+        # within event handlers itself, check if the handler is still
+        # registered before dispatching.
+        # Use .get() rather than indexing: _handlers is a defaultdict, so
+        # indexing it here would resurrect a watch that unschedule() removed
+        # but whose events were already queued.
+        # Handlers are dispatched without holding self._lock to avoid blocking
+        # concurrent calls to schedule(), unschedule(), or stop().
+        with self._lock:
+            handlers = list(self._handlers.get(watch, ()))
+
+        for handler in handlers:
+            with self._lock:
+                is_active = handler in self._handlers.get(watch, ())
+            if is_active:
+                yield handler
+
     def dispatch_events(self, event_queue: EventQueue) -> None:
         entry = event_queue.get(block=True)
         try:
@@ -699,42 +799,14 @@ class BaseObserver(EventDispatcher):
 
             event, watch = entry
 
-            if watch.is_file:
-                target = watch.resolved_path
-                src_path = (
-                    os.path.realpath(os.path.abspath(event.src_path))
-                    if watch.follow_symlink
-                    else os.path.abspath(event.src_path)
-                )
-                dest_path = None
-                if isinstance(event, FileSystemMovedEvent) and event.dest_path:
-                    dest_path = (
-                        os.path.realpath(os.path.abspath(event.dest_path))
-                        if watch.follow_symlink
-                        else os.path.abspath(event.dest_path)
-                    )
-                if src_path != target and dest_path != target:
-                    return
+            if not self._should_dispatch_event(watch, event):
+                return
 
-            # To allow unschedule/stop and safe removal of event handlers
-            # within event handlers itself, check if the handler is still
-            # registered before dispatching.
-            # Use .get() rather than indexing: _handlers is a defaultdict, so
-            # indexing it here would resurrect a watch that unschedule() removed
-            # but whose events were already queued.
-            # Handlers are dispatched without holding self._lock to avoid blocking
-            # concurrent calls to schedule(), unschedule(), or stop().
-            with self._lock:
-                handlers = list(self._handlers.get(watch, ()))
-
-            for handler in handlers:
-                with self._lock:
-                    is_active = handler in self._handlers.get(watch, ())
-                if is_active:
-                    event.watch_path = watch.path
-                    try:
-                        handler.dispatch(event)
-                    except Exception:
-                        logger.exception("Error dispatching event %r to handler %r", event, handler)
+            for handler in self._iter_active_handlers(watch):
+                event.watch_path = watch.path
+                try:
+                    handler.dispatch(event)
+                except Exception:
+                    logger.exception("Error dispatching event %r to handler %r", event, handler)
         finally:
             event_queue.task_done()
