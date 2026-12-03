@@ -69,6 +69,7 @@ class _StartupSyncState:
         "buffering_active",
         "cancel_event",
         "emitter",
+        "ordered",
         "started",
         "target_handlers",
         "unfiltered_acquired",
@@ -83,6 +84,7 @@ class _StartupSyncState:
         handler: FileSystemEventHandler,
         *,
         buffering_active: bool = True,
+        ordered: bool = False,
     ) -> None:
         self.watch = watch
         self.emitter = emitter
@@ -92,6 +94,7 @@ class _StartupSyncState:
         # pre-registration events already sitting in event_queue are not delivered
         # to the new handler; flipped True when _StartupSyncStart is popped.
         self.buffering_active = buffering_active
+        self.ordered = ordered
         self.cancel_event = threading.Event()
         self.started = False
         self.unfiltered_acquired = False
@@ -344,6 +347,8 @@ class EventEmitter(BaseThread):
     def _enqueue_snapshot_sync(
         self,
         enqueue_barrier: Callable[[list[ScannedEntry]], None],
+        *,
+        ordered: bool = False,
     ) -> bool:
         """Synchronously enqueue a startup snapshot barrier if the emitter
         already maintains an in-memory snapshot synchronized with its queue
@@ -648,6 +653,7 @@ class BaseObserver(EventDispatcher):
         event_filter: list[type[FileSystemEvent]] | None = None,
         follow_symlink: bool = False,
         emit_existing: bool = False,
+        ordered_startup: bool = False,
     ) -> ObservedWatch:
         """Schedules watching a path and calls appropriate methods specified
         in the given event handler in response to file system events.
@@ -686,6 +692,18 @@ class BaseObserver(EventDispatcher):
             before the scanner visits it cannot be reconstructed unless the
             backend emits per-child events. Defaults to ``False``.
         :type emit_existing:
+            ``bool``
+        :param ordered_startup:
+            If ``True`` (and ``emit_existing=True``), emit synthetic startup
+            entries in best-effort topological chronological order (parent
+            directories always precede their children). Uses creation time when
+            supported (``statx(2)`` on Linux >= 4.11, ``st_birthtime`` on
+            macOS/BSD, creation time on Windows) and falls back to ``mtime``
+            when birth time is unavailable; entries with unknown timestamps
+            (e.g. vanished paths inferred from live events) sort deterministically
+            after timestamped entries by path. Ignored when ``emit_existing=False``.
+            Defaults to ``False``.
+        :type ordered_startup:
             ``bool``
         :return:
             An :class:`ObservedWatch` object instance representing
@@ -730,7 +748,13 @@ class BaseObserver(EventDispatcher):
                 # starts. Any event queued before START happened prior to the scan (so its
                 # filesystem effect is captured by the scan); any event queued after START
                 # (including everything after schedule() returns) is guaranteed to be buffered.
-                sync_state = self._register_startup_sync(watch, emitter, event_handler, buffering_active=not is_running)
+                sync_state = self._register_startup_sync(
+                    watch,
+                    emitter,
+                    event_handler,
+                    buffering_active=not is_running,
+                    ordered=ordered_startup,
+                )
                 if is_running:
                     sync_state.started = True
                     self._enqueue_startup_barrier(_StartupSyncBarrier(sync_state, _SyncStatus.START))
@@ -896,9 +920,10 @@ class BaseObserver(EventDispatcher):
         handler: FileSystemEventHandler,
         *,
         buffering_active: bool = True,
+        ordered: bool = False,
     ) -> _StartupSyncState:
         """Create and register a startup sync session; caller must hold ``self._lock``."""
-        sync_state = _StartupSyncState(watch, emitter, handler, buffering_active=buffering_active)
+        sync_state = _StartupSyncState(watch, emitter, handler, buffering_active=buffering_active, ordered=ordered)
         # Keep the emitter unfiltered until this sync finishes or is cancelled;
         # a counter (not a bool) handles overlapping syncs on the same emitter.
         emitter._begin_unfiltered_sync()  # noqa: SLF001
@@ -935,7 +960,7 @@ class BaseObserver(EventDispatcher):
         def _enqueue_snapshot(entries: list[ScannedEntry]) -> None:
             self._enqueue_startup_barrier(_StartupSyncBarrier(sync_state, _SyncStatus.COMPLETED, entries))
 
-        if sync_state.emitter._enqueue_snapshot_sync(_enqueue_snapshot):  # noqa: SLF001
+        if sync_state.emitter._enqueue_snapshot_sync(_enqueue_snapshot, ordered=sync_state.ordered):  # noqa: SLF001
             return
 
         worker = threading.Thread(
@@ -956,7 +981,7 @@ class BaseObserver(EventDispatcher):
         scanned: list[ScannedEntry] = []
         error: Exception | None = None
         try:
-            scanned = scan_existing_paths(sync_state.watch, sync_state.cancel_event)
+            scanned = scan_existing_paths(sync_state.watch, sync_state.cancel_event, ordered=sync_state.ordered)
             if sync_state.cancel_event.is_set():
                 status = _SyncStatus.CANCELLED
                 scanned = []
@@ -1027,6 +1052,7 @@ class BaseObserver(EventDispatcher):
             root_path=root_path,
             resolved_root_path=watch.resolved_path,
             is_file=watch.is_file,
+            ordered=sync_state.ordered,
         )
         for entry in preexisting:
             synthetic_event = make_synthetic_created_event(entry)
