@@ -452,6 +452,7 @@ class FSEventsObserver(BaseObserver):
         follow_symlink: bool = False,
         event_filter: list[type[FileSystemEvent]] | None = None,
         emit_existing: bool = False,
+        ordered_startup: bool = False,
     ) -> ObservedWatch:
         # Fix for issue #26: Trace/BPT error when given a unicode path
         # string. https://github.com/gorakhargosh/watchdog/issues#issue/26
@@ -465,4 +466,5 @@ class FSEventsObserver(BaseObserver):
             follow_symlink=follow_symlink,
             event_filter=event_filter,
             emit_existing=emit_existing,
+            ordered_startup=ordered_startup,
         )

@@ -1,7 +1,8 @@
 from __future__ import annotations
 
+import heapq
 import os
-from collections import deque
+from collections import defaultdict, deque
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -17,6 +18,8 @@ from watchdog.events import (
     DirCreatedEvent,
     FileCreatedEvent,
 )
+from watchdog.utils import platform
+from watchdog.utils.statx import get_entry_sort_times_ns
 
 if TYPE_CHECKING:
     import threading
@@ -43,6 +46,8 @@ class ScannedEntry:
 
     path: str
     is_directory: bool
+    sort_time_ns: int | None = None
+    mtime_ns: int | None = None
 
 
 def norm_path_key(path: bytes | str) -> str:
@@ -122,12 +127,16 @@ def _stat_dir_identity(path: str, *, follow_symlink: bool) -> tuple[int, int] | 
 def scan_existing_paths(
     watch: ObservedWatch,
     cancel_event: threading.Event | None = None,
+    *,
+    ordered: bool = False,
 ) -> list[ScannedEntry]:
     """Walk ``watch`` and return existing entries (directories before files).
 
     Does not include the watched root directory itself for directory watches.
     For single-file watches (``watch.is_file``), returns that file if it exists.
     Checks ``cancel_event`` between directory/entry steps and returns early if set.
+    When ``ordered=True``, captures creation time (or mtime fallback) in
+    ``ScannedEntry.sort_time_ns`` for chronological startup sorting.
     """
     if cancel_event is not None and cancel_event.is_set():
         return []
@@ -142,6 +151,9 @@ def scan_existing_paths(
             return []
         # Regular file or symlink to file
         if st is not None:
+            if ordered:
+                sort_ns, mtime_ns = get_entry_sort_times_ns(watch.raw_path, st=st, follow_symlinks=watch.follow_symlink)
+                return [ScannedEntry(watch.raw_path, is_directory=False, sort_time_ns=sort_ns, mtime_ns=mtime_ns)]
             return [ScannedEntry(watch.raw_path, is_directory=False)]
         return []
 
@@ -182,15 +194,46 @@ def scan_existing_paths(
                     continue
 
                 entry_path = entry.path
+                entry_sort_ns: int | None = None
+                entry_mtime_ns: int | None = None
+                if ordered:
+                    if platform.is_linux():
+                        # On Linux, query both btime and mtime in a single statx(2) syscall
+                        # instead of calling entry.stat() + statx(2).
+                        entry_sort_ns, entry_mtime_ns = get_entry_sort_times_ns(
+                            entry_path, follow_symlinks=watch.follow_symlink
+                        )
+                    else:
+                        try:
+                            entry_st = entry.stat(follow_symlinks=watch.follow_symlink)
+                        except OSError:
+                            entry_st = None
+                        entry_sort_ns, entry_mtime_ns = get_entry_sort_times_ns(
+                            entry_path, st=entry_st, follow_symlinks=watch.follow_symlink
+                        )
                 if is_dir:
-                    dirs.append(ScannedEntry(entry_path, is_directory=True))
+                    dirs.append(
+                        ScannedEntry(
+                            entry_path,
+                            is_directory=True,
+                            sort_time_ns=entry_sort_ns,
+                            mtime_ns=entry_mtime_ns,
+                        )
+                    )
                     if watch.is_recursive:
                         dir_id = _stat_dir_identity(entry_path, follow_symlink=watch.follow_symlink)
                         if dir_id is None or dir_id not in ancestors:
                             next_ancestors = ancestors | {dir_id} if dir_id is not None else ancestors
                             pending.append((entry_path, next_ancestors))
                 else:
-                    files.append(ScannedEntry(entry_path, is_directory=False))
+                    files.append(
+                        ScannedEntry(
+                            entry_path,
+                            is_directory=False,
+                            sort_time_ns=entry_sort_ns,
+                            mtime_ns=entry_mtime_ns,
+                        )
+                    )
 
     return dirs + files
 
@@ -228,6 +271,7 @@ def reconcile_startup_events(
     root_path: bytes | str | None = None,
     resolved_root_path: bytes | str | None = None,
     is_file: bool = False,
+    ordered: bool = False,
 ) -> list[ScannedEntry]:
     """Reconcile a startup scan against buffered live events from the scan window.
 
@@ -332,7 +376,18 @@ def reconcile_startup_events(
         rebased_lifecycle = first_lifecycle.get(resolved_key)
         if rebased_lifecycle is not None and rebased_lifecycle[0] == "created":
             continue
-        preexisting.setdefault(resolved_key, ScannedEntry(resolved_path, is_directory=entry.is_directory))
+        preexisting.setdefault(
+            resolved_key,
+            ScannedEntry(
+                resolved_path,
+                is_directory=entry.is_directory,
+                sort_time_ns=entry.sort_time_ns,
+                mtime_ns=entry.mtime_ns,
+            ),
+        )
+
+    if ordered:
+        return _sort_topological_chronological(preexisting)
 
     dirs = sorted(
         (e for e in preexisting.values() if e.is_directory),
@@ -343,6 +398,45 @@ def reconcile_startup_events(
         key=lambda e: e.path,
     )
     return dirs + files
+
+
+def _sort_topological_chronological(entries: dict[str, ScannedEntry]) -> list[ScannedEntry]:
+    """Order ``entries`` in best-effort chronological order using a min-heap
+    while strictly preserving parent-before-child ordering.
+
+    Entries with known timestamps (birth time, or ``mtime`` fallback) sort first
+    by ``(sort_time_ns, mtime_ns, path)``. Entries with unknown timestamps
+    (``sort_time_ns is None``, e.g. vanished paths inferred from live events)
+    sort deterministically after timestamped entries by path rather than at
+    epoch zero.
+    """
+    children_by_parent: defaultdict[str, list[tuple[str, ScannedEntry]]] = defaultdict(list)
+    heap: list[tuple[int, int, int, str, str, ScannedEntry]] = []
+
+    def _heap_item(key: str, entry: ScannedEntry) -> tuple[int, int, int, str, str, ScannedEntry]:
+        unknown_rank = 1 if entry.sort_time_ns is None else 0
+        return (unknown_rank, entry.sort_time_ns or 0, entry.mtime_ns or 0, entry.path, key, entry)
+
+    for key, entry in entries.items():
+        parent_key = norm_path_key(os.path.dirname(entry.path))
+        if parent_key != key and parent_key in entries:
+            children_by_parent[parent_key].append((key, entry))
+        else:
+            heapq.heappush(heap, _heap_item(key, entry))
+
+    ordered_result: list[ScannedEntry] = []
+    emitted: set[str] = set()
+    while heap:
+        _unknown, _sort_ns, _mtime_ns, _path, key, entry = heapq.heappop(heap)
+        if key in emitted:
+            continue
+        emitted.add(key)
+        ordered_result.append(entry)
+        for child_key, child in children_by_parent.pop(key, ()):
+            if child_key not in emitted:
+                heapq.heappush(heap, _heap_item(child_key, child))
+
+    return ordered_result
 
 
 def make_synthetic_created_event(entry: ScannedEntry) -> FileSystemEvent:

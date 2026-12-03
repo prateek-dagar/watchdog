@@ -41,6 +41,7 @@ from watchdog.events import (
 )
 from watchdog.observers.api import DEFAULT_EMITTER_TIMEOUT, DEFAULT_OBSERVER_TIMEOUT, BaseObserver, EventEmitter
 from watchdog.utils.dirsnapshot import DirectorySnapshot, DirectorySnapshotDiff, EmptyDirectorySnapshot
+from watchdog.utils.statx import get_entry_sort_times_ns
 from watchdog.utils.sync import ScannedEntry, norm_path_key, resolve_path
 
 if TYPE_CHECKING:
@@ -90,6 +91,8 @@ class PollingEmitter(EventEmitter):
     def _enqueue_snapshot_sync(
         self,
         enqueue_barrier: Callable[[list[ScannedEntry]], None],
+        *,
+        ordered: bool = False,
     ) -> bool:
         """Copy the current in-memory snapshot and enqueue the startup barrier
         under ``self._lock``.
@@ -110,7 +113,24 @@ class PollingEmitter(EventEmitter):
                         continue
                 elif norm_path_key(path_str) == root_norm:
                     continue
-                entries.append(ScannedEntry(path_str, is_directory=self._snapshot.isdir(raw_path)))
+                sort_ns: int | None = None
+                mtime_ns: int | None = None
+                if ordered:
+                    try:
+                        st = self._snapshot.stat_info(raw_path)
+                    except KeyError:
+                        st = None
+                    sort_ns, mtime_ns = get_entry_sort_times_ns(
+                        path_str, st=st, follow_symlinks=self.watch.follow_symlink
+                    )
+                entries.append(
+                    ScannedEntry(
+                        path_str,
+                        is_directory=self._snapshot.isdir(raw_path),
+                        sort_time_ns=sort_ns,
+                        mtime_ns=mtime_ns,
+                    )
+                )
             enqueue_barrier(entries)
         return True
 
