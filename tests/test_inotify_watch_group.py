@@ -509,3 +509,31 @@ def test_tree_intermediate_placeholder_and_pruning(p: P) -> None:
     inotify._remove_watch_internally(WatchDescriptor(42))  # noqa: SLF001
     assert inotify._tree.find_node_by_path(p("root", "a").encode()) is None  # noqa: SLF001
     inotify.deactivate()
+
+
+@pytest.mark.timeout(5)
+def test_symlinked_root_new_subdir(p: P) -> None:
+    """Symlinked watch root must detect new subdirectories even with follow_symlink=False (#353)."""
+    mkdir(p("real", "orig_sub"), parents=True)
+    mkdir(p("outside"))
+    symlink(p("outside"), p("real", "nested_sym"), target_is_directory=True)
+    symlink(p("real"), p("link"), target_is_directory=True)
+
+    inotify = create_inotify_watch(p("link").encode(), recursive=True, follow_symlink=False)
+    try:
+        # Nested symlink must still be skipped when follow_symlink=False.
+        assert p("link", "nested_sym").encode() not in inotify._active_callbacks_by_path  # noqa: SLF001
+
+        mkdir(p("link", "new_sub"))
+        touch(p("link", "new_sub", "hello.txt"))
+
+        target = p("link", "new_sub", "hello.txt").encode()
+        seen = False
+        for _ in range(20):
+            ev = inotify.read_event()
+            if isinstance(ev, PathedInotifyEvent) and ev.path == target:
+                seen = True
+                break
+        assert seen
+    finally:
+        inotify.deactivate()

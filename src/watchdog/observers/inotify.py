@@ -471,8 +471,16 @@ class InotifyWatchGroup(WatchCallback):
         """
         if (existing := self._tree.find_node_by_path(path)) is not None and existing.wd != _INVALID_WD:
             return
+        # Follow a symlinked watch root when it points to a directory (matching
+        # os.walk, FSEvents, Kqueue, and Polling) while keeping IN_DONT_FOLLOW
+        # on nested paths when follow_symlink=False (see #353).
+        mask = (
+            Mask(self.event_mask & ~InotifyConstants.IN_DONT_FOLLOW)
+            if path == self.path and os.path.isdir(path)
+            else self.event_mask
+        )
         try:
-            wd = self._inotify_fd.add_callback(path, self.event_mask, self._callback, self._id)
+            wd = self._inotify_fd.add_callback(path, mask, self._callback, self._id)
             node = self._tree.insert_node(path, wd)
             if node is None:
                 self._inotify_fd.remove_callbacks([(wd, self._id)])
