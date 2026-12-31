@@ -2,6 +2,10 @@
 :synopsis: Native asyncio observers, handlers, and event-stream helpers.
 :author: Prateek Dagar <prateek-dagar>
 
+.. note::
+    Native ``asyncio`` support is **experimental** in 7.2. The public API may
+    evolve in future releases based on community feedback before being marked
+    stable.
 """
 
 from __future__ import annotations
@@ -16,10 +20,12 @@ from collections import deque
 from typing import TYPE_CHECKING, cast
 
 from watchdog.observers.api import DEFAULT_OBSERVER_TIMEOUT, BaseObserver
+from watchdog.utils.errors import ExceptionSource
+from watchdog.utils.supervisor import EmitterState
 
 if TYPE_CHECKING:
     import types
-    from collections.abc import Sequence
+    from collections.abc import Iterable, Sequence
     from pathlib import Path
     from typing import Any, Self
 
@@ -44,6 +50,7 @@ if TYPE_CHECKING:
     from watchdog.observers import ObserverType
     from watchdog.observers.api import EventEmitter, ObservedWatch
     from watchdog.utils import Seconds
+    from watchdog.utils.supervisor import RestartPolicy
 
 logger = logging.getLogger(__name__)
 
@@ -91,7 +98,7 @@ async def _await_uninterruptible(fut: asyncio.Future[Any]) -> Any:
             await asyncio.shield(fut)
         except asyncio.CancelledError as exc:
             cancelled = exc
-    result = await fut
+    result = fut.result()
     if cancelled is not None:
         raise cancelled
     return result
@@ -241,13 +248,12 @@ class AsyncEventSink:
     def _enqueue_on_loop(
         self,
         item: tuple[FileSystemEvent, ObservedWatch],
-        generation: int | None = None,
+        generation: int,
     ) -> None:
-        if generation is not None and generation != self._generation:
-            return
         with self._lock:
-            discard = self._state is _SinkState.CLOSING_DISCARD
-        if discard or self._loop_state is not _SinkState.OPEN:
+            if generation != self._generation or self._state is _SinkState.CLOSING_DISCARD:
+                return
+        if self._loop_state is not _SinkState.OPEN:
             return
         if self._maxsize > 0 and len(self._buffer) >= self._maxsize:
             logger.warning("AsyncEventSink buffer is full; dropping event %r", item[0])
@@ -278,9 +284,10 @@ class AsyncEventSink:
             with contextlib.suppress(RuntimeError):
                 loop.call_soon_threadsafe(self._close_on_loop, target_state, self._generation)
 
-    def _close_on_loop(self, target_state: _SinkState, generation: int | None = None) -> None:
-        if generation is not None and generation != self._generation:
-            return
+    def _close_on_loop(self, target_state: _SinkState, generation: int) -> None:
+        with self._lock:
+            if generation != self._generation:
+                return
         if self._loop_state is not _SinkState.CLOSING_DISCARD:
             self._loop_state = target_state
         if self._loop_state is _SinkState.CLOSING_DISCARD:
@@ -325,9 +332,20 @@ class AsyncFileSystemEventHandler:
         except Exception as exc:
             await _maybe_await(self.on_exception(event, exc))
 
-    async def on_exception(self, event: FileSystemEvent, exc: Exception) -> None:
-        """Handle an exception raised while dispatching ``event``."""
-        logger.error("Error dispatching event %r to handler %r", event, self, exc_info=exc)
+    async def on_exception(
+        self,
+        event: FileSystemEvent | None,
+        exc: Exception,
+        *,
+        source: ExceptionSource = ExceptionSource.DISPATCH,
+        watch: ObservedWatch | None = None,
+        recoverable: bool = True,
+    ) -> None:
+        """Handle an exception raised while dispatching ``event`` or from an emitter thread."""
+        if source is ExceptionSource.EMITTER:
+            logger.error("Unhandled emitter error for %r (recoverable=%s)", watch, recoverable, exc_info=exc)
+        else:
+            logger.error("Error dispatching event %r to handler %r", event, self, exc_info=exc)
 
     async def on_any_event(self, event: FileSystemEvent) -> None:
         """Called for every event."""
@@ -419,6 +437,7 @@ class AsyncObserver:
     ) -> None:
         self._observer = _build_observer(observer_class, emitter_class, timeout, observer_kwargs)
         self._loop = loop
+        self._active_loop: asyncio.AbstractEventLoop | None = None
         self._sink = AsyncEventSink(loop=loop)
         self._state = _ObserverState.STOPPED
         self._start_task: asyncio.Task[None] | None = None
@@ -428,12 +447,122 @@ class AsyncObserver:
         self._dispatch_task: asyncio.Task[None] | None = None
         self._failed_dispatch_task: asyncio.Task[None] | None = None
         self._caller_cancelled_dispatch = False
-        self._observer._set_external_sink(self._sink)  # noqa: SLF001
+        self._control_lock = threading.Lock()
+        self._control_tasks: set[asyncio.Task[None]] = set()
+        self._observer._set_external_sink(  # noqa: SLF001
+            self._sink,
+            on_emitter_error=self._handle_emitter_error_from_thread,
+            on_emitter_revived=self._handle_emitter_revived_from_thread,
+        )
 
     @property
     def is_running(self) -> bool:
         """Whether the async observer is currently running."""
         return self._state is _ObserverState.RUNNING
+
+    @property
+    def restart_policy(self) -> RestartPolicy | None:
+        """Current :class:`~watchdog.utils.supervisor.RestartPolicy`, or ``None`` if disabled."""
+        return self._observer.restart_policy
+
+    @restart_policy.setter
+    def restart_policy(self, policy: RestartPolicy | None) -> None:
+        self._observer.restart_policy = policy
+
+    @property
+    def exceptions(self) -> dict[ObservedWatch, Exception]:
+        """Snapshot of the most recent unhandled emitter exception per watch."""
+        return self._observer.exceptions
+
+    @property
+    def emitter_states(self) -> dict[ObservedWatch, EmitterState]:
+        """Snapshot of the current :class:`~watchdog.utils.supervisor.EmitterState` per watch."""
+        return self._observer.emitter_states
+
+    def is_healthy(self) -> bool:
+        """Return ``True`` if the async observer and every scheduled emitter are running."""
+        states = self.emitter_states
+        return self.is_running and all(state is EmitterState.RUNNING for state in states.values())
+
+    async def on_emitter_revived(self, watch: ObservedWatch) -> None:
+        """Called on the event loop after a failed or stopped emitter is revived.
+
+        Override as either an ``async def`` or synchronous method to observe
+        recoveries. An :class:`~watchdog.events.EventsLostEvent` is delivered
+        through the async sink before or alongside this notification.
+        """
+
+    def _schedule_control_callback(self, callback: Any, *args: Any, **kwargs: Any) -> bool:
+        with self._control_lock:
+            loop = self._active_loop
+        if loop is None or loop.is_closed():
+            return False
+        try:
+            loop.call_soon_threadsafe(self._spawn_control_task, loop, callback, args, kwargs)
+        except RuntimeError:
+            return False
+        return True
+
+    def _spawn_control_task(
+        self,
+        loop: asyncio.AbstractEventLoop,
+        callback: Any,
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+    ) -> None:
+        if self._state is _ObserverState.STOPPED:
+            if callback == self._dispatch_emitter_error:
+                watch, exc = args
+                recoverable = kwargs["recoverable"]
+                logger.error("Unhandled emitter error for %r (recoverable=%s)", watch, recoverable, exc_info=exc)
+            return
+        task = loop.create_task(callback(*args, **kwargs))
+        self._control_tasks.add(task)
+        task.add_done_callback(self._control_tasks.discard)
+
+    def _handle_emitter_error_from_thread(
+        self,
+        watch: ObservedWatch,
+        exc: Exception,
+        recoverable: bool,  # noqa: FBT001
+        _will_retry: bool,  # noqa: FBT001
+    ) -> None:
+        if not self._schedule_control_callback(self._dispatch_emitter_error, watch, exc, recoverable=recoverable):
+            logger.error("Unhandled emitter error for %r (recoverable=%s)", watch, recoverable, exc_info=exc)
+
+    def _handle_emitter_revived_from_thread(self, watch: ObservedWatch) -> None:
+        self._schedule_control_callback(self._dispatch_emitter_revived, watch)
+
+    async def _dispatch_emitter_error(
+        self,
+        watch: ObservedWatch,
+        exc: Exception,
+        *,
+        recoverable: bool,
+    ) -> None:
+        delivered = False
+        for handler in self._observer._iter_active_handlers(watch):  # noqa: SLF001
+            delivered = True
+            try:
+                await _maybe_await(
+                    cast("Any", handler).on_exception(
+                        None,
+                        exc,
+                        source=ExceptionSource.EMITTER,
+                        watch=watch,
+                        recoverable=recoverable,
+                    )
+                )
+            except Exception:
+                logger.exception("Error in on_exception hook for %r", handler)
+        if not delivered:
+            logger.error("Unhandled emitter error for %r (recoverable=%s)", watch, recoverable, exc_info=exc)
+
+    async def _dispatch_emitter_revived(self, watch: ObservedWatch) -> None:
+        try:
+            await _maybe_await(self.on_emitter_revived(watch))
+        except Exception:
+            logger.exception("Error in on_emitter_revived for %r", watch)
 
     @property
     def emitters(self) -> set[EventEmitter]:
@@ -447,7 +576,7 @@ class AsyncObserver:
         path: str | Path,
         *,
         recursive: bool = False,
-        event_filter: list[type[FileSystemEvent]] | None = None,
+        event_filter: Iterable[type[FileSystemEvent]] | None = None,
         follow_symlink: bool = False,
     ) -> ObservedWatch:
         """Schedule watching ``path`` and return its :class:`~watchdog.observers.api.ObservedWatch`."""
@@ -491,12 +620,15 @@ class AsyncObserver:
         return running_loop
 
     def _on_start_task_done(self, task: asyncio.Task[None]) -> None:
-        if self._start_task is task:
-            self._start_task = None
+        if self._start_task is not task:
+            return
+        self._start_task = None
         if self._state is _ObserverState.STARTING:
             # _perform_start was cancelled before entering its body (no rollback ran),
             # so restore STOPPED invariants immediately to prevent stop() from spinning.
             self._observer._set_externally_managed(active=False)  # noqa: SLF001
+            with self._control_lock:
+                self._active_loop = None
             self._sink.close(discard_pending=True)
             self._state = _ObserverState.STOPPED
 
@@ -533,10 +665,11 @@ class AsyncObserver:
             break
 
         self._sink.attach_loop(loop)
+        with self._control_lock:
+            self._active_loop = loop
         self._failed_dispatch_task = None
         self._caller_cancelled_dispatch = False
-        with self._observer._lock:  # noqa: SLF001
-            self._observer._draining = False  # noqa: SLF001
+        self._observer._set_draining(draining=False)  # noqa: SLF001
         self._state = _ObserverState.STARTING
         self._observer._set_externally_managed(active=True)  # noqa: SLF001
 
@@ -566,12 +699,27 @@ class AsyncObserver:
         self._dispatch_task = loop.create_task(self._dispatch_loop())
         self._state = _ObserverState.RUNNING
 
+    async def _drain_control_tasks(self) -> None:
+        while self._control_tasks:
+            pending = list(self._control_tasks)
+            await asyncio.gather(*pending, return_exceptions=True)
+
     async def _finalize_stop(self) -> None:
+        loop = asyncio.get_running_loop()
         try:
-            await _await_uninterruptible(asyncio.ensure_future(asyncio.to_thread(self._observer.on_thread_stop)))
+            await _await_uninterruptible(loop.create_task(asyncio.to_thread(self._teardown_observer)))
+            await self._drain_control_tasks()
         finally:
+            self._observer._set_draining(draining=False)  # noqa: SLF001
+            with self._control_lock:
+                self._active_loop = None
             self._stop_task = None
             self._state = _ObserverState.STOPPED
+
+    def _teardown_observer(self) -> None:
+        # Quiesce (do not permanently shut down) so AsyncObserver remains restartable.
+        self._observer._quiesce_supervisor()  # noqa: SLF001
+        self._observer.on_thread_stop()
 
     async def _await_non_drain_stop(
         self,
@@ -645,6 +793,7 @@ class AsyncObserver:
         # Keep _dispatch_task assigned until teardown clears it so concurrent
         # self-stop calls from a running handler continue to recognize current_task().
         wait_task = None if is_self_dispatch else dispatch_task
+        self._observer._set_draining(draining=True)  # noqa: SLF001
         self._state = _ObserverState.STOPPING
         stop_task = loop.create_task(self._perform_stop(wait_task, drain=drain))
         self._stop_task = stop_task
@@ -666,10 +815,11 @@ class AsyncObserver:
             await failed_task
 
     async def _perform_stop(self, wait_task: asyncio.Task[None] | None, *, drain: bool) -> None:
+        loop = asyncio.get_running_loop()
         try:
             if drain:
+                await _await_uninterruptible(loop.create_task(asyncio.to_thread(self._observer._quiesce_supervisor)))  # noqa: SLF001
                 with self._observer._lock:  # noqa: SLF001
-                    self._observer._draining = True  # noqa: SLF001
                     emitters = list(self._observer._emitters)  # noqa: SLF001
                 await asyncio.to_thread(self._observer._stop_and_join_emitters, emitters)  # noqa: SLF001
                 self._sink.close(discard_pending=False)
@@ -684,8 +834,12 @@ class AsyncObserver:
                         raise
         finally:
             try:
-                await _await_uninterruptible(asyncio.ensure_future(asyncio.to_thread(self._observer.on_thread_stop)))
+                await _await_uninterruptible(loop.create_task(asyncio.to_thread(self._teardown_observer)))
+                await self._drain_control_tasks()
             finally:
+                self._observer._set_draining(draining=False)  # noqa: SLF001
+                with self._control_lock:
+                    self._active_loop = None
                 self._dispatch_task = None
                 self._stop_task = None
                 self._caller_cancelled_dispatch = False
@@ -711,6 +865,7 @@ class AsyncObserver:
             # emitters rather than leaving background OS threads orphaned.
             if self._state is _ObserverState.RUNNING:
                 self._observer._set_externally_managed(active=False)  # noqa: SLF001
+                self._observer._set_draining(draining=True)  # noqa: SLF001
                 self._sink.close(discard_pending=True)
                 self._state = _ObserverState.STOPPING
                 if failed:
@@ -753,7 +908,7 @@ class _WatchAsyncIterator:
         paths: Sequence[str | Path],
         *,
         recursive: bool = False,
-        event_filter: list[type[FileSystemEvent]] | None = None,
+        event_filter: Iterable[type[FileSystemEvent]] | None = None,
         follow_symlink: bool = False,
         stop_event: asyncio.Event | None = None,
         observer_class: ObserverType | type[BaseObserver] | None = None,
@@ -817,18 +972,37 @@ class _WatchAsyncIterator:
             self._observer_kwargs,
         )
 
-        def on_emitter_exit(_emitter: EventEmitter, exc: Exception | None) -> None:
-            if exc is not None:
-                with self._error_lock:
-                    if self._emitter_error is None:
-                        self._emitter_error = exc
-                        sink.close(discard_pending=False)
+        def _record_terminal_error(exc: Exception) -> None:
+            with self._error_lock:
+                if self._emitter_error is None:
+                    self._emitter_error = exc
+                    sink.close(discard_pending=False)
 
-        observer._set_external_sink(sink, on_emitter_exit=on_emitter_exit)  # noqa: SLF001
+        def on_emitter_exit(
+            _emitter: EventEmitter,
+            exc: Exception | None,
+            will_retry: bool,  # noqa: FBT001
+        ) -> None:
+            if exc is not None and not will_retry:
+                _record_terminal_error(exc)
+
+        def on_emitter_error(
+            _watch: ObservedWatch,
+            exc: Exception,
+            _recoverable: bool,  # noqa: FBT001
+            will_retry: bool,  # noqa: FBT001
+        ) -> None:
+            if not will_retry:
+                _record_terminal_error(exc)
+
+        observer._set_external_sink(  # noqa: SLF001
+            sink,
+            on_emitter_exit=on_emitter_exit,
+            on_emitter_error=on_emitter_error,
+        )
         self._sink = sink
         self._sink_iter = sink.__aiter__()
         self._observer = observer
-        self._started = True
 
         # Placeholder handler satisfies BaseObserver.schedule(); events are
         # consumed straight from sink without running EventDispatcher.
@@ -854,9 +1028,10 @@ class _WatchAsyncIterator:
             sink.close(discard_pending=True)
             self._observer = None
             observer._set_externally_managed(active=False)  # noqa: SLF001
-            await _await_uninterruptible(loop.create_task(asyncio.to_thread(observer.on_thread_stop)))
+            await _await_uninterruptible(loop.create_task(asyncio.to_thread(self._shutdown_observer, observer)))
             raise
 
+        self._started = True
         if self._stop_event is not None and not self._closed:
             self._stop_waiter = loop.create_task(self._wait_for_stop(self._stop_event, sink))
 
@@ -928,7 +1103,12 @@ class _WatchAsyncIterator:
         self._observer = None
         if observer is not None:
             observer._set_externally_managed(active=False)  # noqa: SLF001
-            await asyncio.to_thread(observer.on_thread_stop)
+            await asyncio.to_thread(self._shutdown_observer, observer)
+
+    @staticmethod
+    def _shutdown_observer(observer: BaseObserver) -> None:
+        observer._shutdown_supervisor()  # noqa: SLF001
+        observer.on_thread_stop()
 
     async def __aenter__(self) -> Self:
         """Enter the async context manager, starting watches immediately."""
@@ -949,7 +1129,7 @@ class _WatchAsyncIterator:
 def awatch(
     *paths: str | Path,
     recursive: bool = False,
-    event_filter: list[type[FileSystemEvent]] | None = None,
+    event_filter: Iterable[type[FileSystemEvent]] | None = None,
     follow_symlink: bool = False,
     stop_event: asyncio.Event | None = None,
     observer_class: ObserverType | type[BaseObserver] | None = None,

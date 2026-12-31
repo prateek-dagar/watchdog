@@ -445,51 +445,58 @@ class BaseObserver(EventDispatcher):
         self._emitter_class = emitter_class
         self._emitter_kwargs = kwargs
         self._lock = threading.RLock()
-        # Leaf lock synchronizing _emitter_for_watch mutations and _emitter_exceptions
-        # with _on_emitter_exit(). Never hold this lock across start(), stop(), or join(),
-        # and always acquire after self._lock if both are taken.
+        # Leaf lock synchronizing _emitter_for_watch, _emitter_exceptions, and
+        # external-sink callbacks with _on_emitter_exit(). Never hold this lock
+        # across start(), stop(), or join(), and always acquire after self._lock
+        # if both are taken.
         self._exceptions_lock = threading.Lock()
-        # Leaf lock guarding _emitter_exit_callback only: unschedule() calls
-        # emitter.join() while holding self._lock, so _on_emitter_exit must never
-        # acquire self._lock or it will ABBA-deadlock with emitter exit notification.
-        self._exit_callback_lock = threading.Lock()
         self._watches: set[ObservedWatch] = set()
         self._handlers: defaultdict[ObservedWatch, set[FileSystemEventHandler]] = defaultdict(set)
         self._emitters: set[EventEmitter] = set()
         self._emitter_for_watch: dict[ObservedWatch, EventEmitter] = {}
         self._emitter_exceptions: dict[ObservedWatch, Exception] = {}
         self._supervisor = _EmitterSupervisor(restart_policy, self._revive_watch)
+        # TODO: Consider extracting a shared WatchManager once #1452 lands if
+        # sync/async observer coordination grows further.
         self._event_sink: EventSink = self._event_queue
         self._externally_managed = False
-        self._emitter_exit_callback: Callable[[EventEmitter, Exception | None], None] | None = None
+        self._emitter_exit_callback: Callable[[EventEmitter, Exception | None, bool], None] | None = None
+        self._emitter_error_callback: Callable[[ObservedWatch, Exception, bool, bool], None] | None = None
+        self._emitter_revived_callback: Callable[[ObservedWatch], None] | None = None
         self._draining = False
         self._drain_completed: bool | None = None
 
     def _set_external_sink(
         self,
         sink: EventSink,
-        on_emitter_exit: Callable[[EventEmitter, Exception | None], None] | None = None,
+        *,
+        on_emitter_exit: Callable[[EventEmitter, Exception | None, bool], None] | None = None,
+        on_emitter_error: Callable[[ObservedWatch, Exception, bool, bool], None] | None = None,
+        on_emitter_revived: Callable[[ObservedWatch], None] | None = None,
     ) -> None:
-        """Route future emitters to ``sink`` and register an optional emitter-exit hook.
+        """Route emitters and control notifications to an external async consumer.
 
         Used by :class:`~watchdog.observers.async_api.AsyncObserver` and
-        :func:`~watchdog.observers.async_api.awatch` to consume events directly on an
-        asyncio event loop without starting the :class:`EventDispatcher` thread.
+        :func:`~watchdog.observers.async_api.awatch` so events (including
+        revival ``EventsLostEvent`` markers) and emitter errors never pile up
+        in the unused :class:`EventQueue`.
         """
         with self._lock:
             self._event_sink = sink
-            with self._exit_callback_lock:
+            with self._exceptions_lock:
                 self._emitter_exit_callback = on_emitter_exit
+                self._emitter_error_callback = on_emitter_error
+                self._emitter_revived_callback = on_emitter_revived
 
     def _set_externally_managed(self, *, active: bool) -> None:
         """Record whether emitter lifecycle is driven externally (without dispatcher thread)."""
         with self._lock:
             self._externally_managed = active
 
-    def _is_dispatching_active(self) -> bool:
-        """Return ``True`` if newly scheduled emitters should start immediately."""
+    def _set_draining(self, *, draining: bool) -> None:
+        """Update the draining flag under ``self._lock``."""
         with self._lock:
-            return self._externally_managed or (self.is_alive() and self.should_keep_running())
+            self._draining = draining
 
     @property
     def restart_policy(self) -> RestartPolicy | None:
@@ -539,6 +546,14 @@ class BaseObserver(EventDispatcher):
             and self.should_keep_running()
             and all(state is EmitterState.RUNNING for state in states.values())
         )
+
+    def _quiesce_supervisor(self) -> None:
+        """Cancel pending revivals and join live supervisor threads without permanent shutdown."""
+        current = threading.current_thread()
+        for thread in self._supervisor.quiesce():
+            if thread is not current:
+                with contextlib.suppress(RuntimeError):
+                    thread.join()
 
     def _shutdown_supervisor(self) -> None:
         """Stop the supervisor and join its threads outside ``self._lock``."""
@@ -590,7 +605,7 @@ class BaseObserver(EventDispatcher):
             if (
                 policy is None
                 or self._draining
-                or not self.should_keep_running()
+                or (not self._externally_managed and not self.should_keep_running())
                 or watch not in self._watches
                 or not self._supervisor.is_current(watch, generation)
                 or self._emitter_for_watch.get(watch) is not old_emitter
@@ -647,16 +662,45 @@ class BaseObserver(EventDispatcher):
         gap_event = EventsLostEvent(
             watch.resolved_path if watch.is_file else watch.path, is_directory=not watch.is_file
         )
+        revived_callback: Callable[[ObservedWatch], None] | None = None
         with self._lock:
             if watch not in self._watches or self._emitter_for_watch.get(watch) is not new_emitter:
                 return
-            with self._drain_lock:
-                if not self._dispatcher_exited:
-                    self.event_queue.put((gap_event, watch))
-                    self.event_queue.put(_EmitterRevivedBarrier(watch))
+            if self._event_sink is not self._event_queue:
+                self._event_sink.put((gap_event, watch))
+                with self._exceptions_lock:
+                    revived_callback = self._emitter_revived_callback
+            else:
+                with self._drain_lock:
+                    if not self._dispatcher_exited:
+                        self.event_queue.put((gap_event, watch))
+                        self.event_queue.put(_EmitterRevivedBarrier(watch))
+        if revived_callback is not None:
+            try:
+                revived_callback(watch)
+            except Exception:
+                logger.exception("Error in on_emitter_revived callback for %r", watch)
 
-    def _report_emitter_error(self, watch: ObservedWatch, exc: Exception, *, recoverable: bool) -> None:
-        """Route an emitter exception onto the dispatcher thread, or log if exited."""
+    def _report_emitter_error(
+        self,
+        watch: ObservedWatch,
+        exc: Exception,
+        *,
+        recoverable: bool,
+        will_retry: bool = False,
+    ) -> None:
+        """Route an emitter exception to the dispatcher, external callback, or logger."""
+        if self._event_sink is not self._event_queue:
+            with self._exceptions_lock:
+                error_callback = self._emitter_error_callback
+            if error_callback is not None:
+                try:
+                    error_callback(watch, exc, recoverable, will_retry)
+                except Exception:
+                    logger.exception("Error in on_emitter_error callback for %r", watch)
+                return
+            logger.error("Unhandled emitter error for %r (recoverable=%s)", watch, recoverable, exc_info=exc)
+            return
         with self._drain_lock:
             if not self._dispatcher_exited:
                 self.event_queue.put(_EmitterErrorBarrier(watch, exc, recoverable=recoverable))
@@ -671,10 +715,10 @@ class BaseObserver(EventDispatcher):
         """
         outcome: _RevivalOutcome | None = None
         recoverable = exc is not None and is_recoverable_error(exc)
-        # Hold _exceptions_lock across the identity check, exception record, and
-        # schedule_revival() so emitter_states never observes a transient FAILED
-        # flash or lets a stale exit poison a re-scheduled watch. Logging is
-        # deferred until after releasing the lock.
+        # Hold _exceptions_lock across the identity check, exception record,
+        # schedule_revival(), and callback snapshot so emitter_states never
+        # observes a transient FAILED flash or invokes a stale exit callback.
+        # Logging and callbacks run after releasing the lock.
         with self._exceptions_lock:
             if self._emitter_for_watch.get(emitter.watch) is not emitter:
                 return
@@ -686,17 +730,18 @@ class BaseObserver(EventDispatcher):
                     outcome = self._supervisor.schedule_revival(emitter.watch, emitter, None, is_retryable=True)
             elif policy is not None and recoverable:
                 outcome = self._supervisor.schedule_revival(emitter.watch, emitter, exc, is_retryable=True)
+            callback = self._emitter_exit_callback
 
+        will_retry = outcome is not None and outcome.scheduled
         if outcome is not None:
             _log_revival_outcome(emitter.watch, exc, outcome)
         if exc is not None:
-            # Route error reporting onto the dispatcher thread via event_queue so
-            # user on_exception() hooks never run on the dying emitter thread.
-            self._report_emitter_error(emitter.watch, exc, recoverable=recoverable)
-        with self._exit_callback_lock:
-            callback = self._emitter_exit_callback
+            # Route error reporting onto the dispatcher thread via event_queue (or
+            # external callback in async mode) so user on_exception() hooks never
+            # run on the dying emitter thread.
+            self._report_emitter_error(emitter.watch, exc, recoverable=recoverable, will_retry=will_retry)
         if callback is not None:
-            callback(emitter, exc)
+            callback(emitter, exc, will_retry)
 
     def on_emitter_error(self, watch: ObservedWatch, exc: Exception, *, recoverable: bool) -> None:
         """Handle an unhandled exception from an emitter on the dispatcher thread.
@@ -902,7 +947,7 @@ class BaseObserver(EventDispatcher):
                 self._supervisor.register_watch(watch, emitter)
                 self._add_emitter(emitter)
                 try:
-                    if self._is_dispatching_active():
+                    if self._externally_managed or (self.is_alive() and self.should_keep_running()):
                         self._supervisor.mark_started(watch, emitter)
                         emitter.start()
                 except BaseException:

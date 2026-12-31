@@ -369,6 +369,20 @@ class _EmitterSupervisor:
             self._clear_pending(drop_watches=drop_watches)
             self._cond.notify_all()
 
+    def quiesce(self) -> list[threading.Thread]:
+        """Cancel all pending revivals and return live threads to join unlocked.
+
+        Unlike :meth:`shutdown`, this does not mark the supervisor permanently
+        stopped so restartable observers (such as ``AsyncObserver``) can keep
+        using it after restarting.
+        """
+        with self._cond:
+            self._clear_pending(drop_watches=True)
+            threads = [thread for thread in self._threads if thread.is_alive()]
+            self._threads.clear()
+            self._cond.notify_all()
+            return threads
+
     def shutdown(self) -> list[threading.Thread]:
         """Stop the supervisor permanently and return live threads to join unlocked."""
         with self._cond:

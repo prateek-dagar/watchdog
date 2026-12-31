@@ -73,10 +73,12 @@ def test_sink_put_close_race_and_rebind() -> None:
     async def run_race() -> tuple[list[str], list[str], bool]:
         sink = AsyncEventSink()
         scheduled: list[str] = []
+        first_seen = asyncio.Event()
         orig_enqueue = sink._enqueue_on_loop  # noqa: SLF001
 
-        def spy_enqueue(item: tuple[FileSystemEvent, ObservedWatch], generation: int | None = None) -> None:
+        def spy_enqueue(item: tuple[FileSystemEvent, ObservedWatch], generation: int) -> None:
             scheduled.append(str(item[0].src_path))
+            first_seen.set()
             orig_enqueue(item, generation)
 
         sink._enqueue_on_loop = spy_enqueue  # type: ignore[method-assign]  # noqa: SLF001
@@ -92,11 +94,14 @@ def test_sink_put_close_race_and_rebind() -> None:
         t1.start()
         t2.start()
         barrier.wait(timeout=2.0)
-        # Ensure at least some callbacks run before close(), while still racing producers.
-        await asyncio.sleep(0.001)
+        # Wait until at least one callback is processed before closing mid-race.
+        async with asyncio.timeout(5.0):
+            await first_seen.wait()
         sink.close(discard_pending=False)
         t1.join(timeout=2.0)
         t2.join(timeout=2.0)
+        assert not t1.is_alive()
+        assert not t2.is_alive()
 
         consumed = [str(item[0].src_path) async for item in sink]
         return consumed, scheduled, sink.empty()
@@ -350,7 +355,7 @@ def test_start_cancel_rollback_no_overlap(tmp_path: Path) -> None:
     allow_start_exit = threading.Event()
     start_finished = threading.Event()
     stop_entered = threading.Event()
-    overlap = False
+    overlap = threading.Event()
 
     async def run() -> None:
         loop = asyncio.get_running_loop()
@@ -361,18 +366,16 @@ def test_start_cancel_rollback_no_overlap(tmp_path: Path) -> None:
                 super().__init__(_BurstEmitter, timeout=timeout)
 
             def on_thread_start(self) -> None:
-                nonlocal overlap
                 loop.call_soon_threadsafe(start_entered.set)
                 allow_start_exit.wait(timeout=5.0)
                 if stop_entered.is_set():
-                    overlap = True
+                    overlap.set()
                 start_finished.set()
 
             def on_thread_stop(self) -> None:
-                nonlocal overlap
                 stop_entered.set()
                 if not start_finished.is_set():
-                    overlap = True
+                    overlap.set()
                 super().on_thread_stop()
 
         observer = AsyncObserver(observer_class=BlockingStartObserver, timeout=0.05)
@@ -390,7 +393,7 @@ def test_start_cancel_rollback_no_overlap(tmp_path: Path) -> None:
         with pytest.raises(asyncio.CancelledError):
             await start_task
         assert stop_entered.is_set()
-        assert not overlap
+        assert not overlap.is_set()
         assert not observer.is_running
 
     asyncio.run(run())
@@ -750,3 +753,183 @@ def test_awatch_errors_and_cancels(tmp_path: Path, monkeypatch: pytest.MonkeyPat
             await t
 
     asyncio.run(run_cancels())
+
+
+@pytest.mark.parametrize("mode", ["recoverable", "unrecoverable", "no-handler"])
+def test_async_observer_supervisor_and_errors(caplog: pytest.LogCaptureFixture, mode: str) -> None:
+    import logging
+
+    from watchdog.events import EventsLostEvent
+    from watchdog.utils.errors import ExceptionSource
+    from watchdog.utils.supervisor import EmitterState, RestartPolicy
+
+    lock = threading.Lock()
+    attempts = 0
+
+    class ModeEmitter(EventEmitter):
+        def queue_events(self, timeout: Seconds) -> None:
+            nonlocal attempts
+            with lock:
+                attempts += 1
+                current = attempts
+            if mode == "unrecoverable":
+                error = PermissionError("denied")
+                raise error
+            if current == 1:
+                raise ConnectionResetError("transient drop")
+            self.stopped_event.wait(timeout)
+
+    class ErrorHandler(AsyncFileSystemEventHandler):
+        def __init__(self) -> None:
+            self.errors: list[tuple[Exception, ExceptionSource, ObservedWatch | None, bool]] = []
+            self.lost: list[EventsLostEvent] = []
+            self.got_error = asyncio.Event()
+            self.got_lost = asyncio.Event()
+
+        async def on_exception(
+            self,
+            event: FileSystemEvent | None,
+            exc: Exception,
+            *,
+            source: ExceptionSource = ExceptionSource.DISPATCH,
+            watch: ObservedWatch | None = None,
+            recoverable: bool = True,
+        ) -> None:
+            self.errors.append((exc, source, watch, recoverable))
+            self.got_error.set()
+
+        async def on_events_lost(self, event: EventsLostEvent) -> None:
+            self.lost.append(event)
+            self.got_lost.set()
+
+    revived_watches: list[ObservedWatch] = []
+    revived_event = asyncio.Event()
+
+    class ReviveAsyncObserver(AsyncObserver):
+        async def on_emitter_revived(self, watch: ObservedWatch) -> None:
+            revived_watches.append(watch)
+            revived_event.set()
+
+    async def run() -> None:
+        if mode == "no-handler":
+            observer = AsyncObserver(emitter_class=_BurstEmitter, timeout=0.05)
+            watch = ObservedWatch("/removed", recursive=False)
+            await observer._dispatch_emitter_error(watch, RuntimeError("boom"), recoverable=False)  # noqa: SLF001
+            return
+
+        policy = (
+            RestartPolicy(initial_delay=0.02, max_delay=0.05)
+            if mode == "recoverable"
+            else RestartPolicy(initial_delay=60.0, max_delay=60.0)
+        )
+        observer = ReviveAsyncObserver(emitter_class=ModeEmitter, timeout=0.05, restart_policy=policy)
+        handler = ErrorHandler()
+        watch = observer.schedule(handler, "/async-share")
+        await observer.start()
+        try:
+            async with asyncio.timeout(5.0):
+                await handler.got_error.wait()
+                if mode == "recoverable":
+                    await handler.got_lost.wait()
+                    await revived_event.wait()
+            assert observer.restart_policy == policy
+            assert len(handler.errors) == 1
+            assert handler.errors[0][1] is ExceptionSource.EMITTER
+            assert handler.errors[0][2] == watch
+            assert observer._observer.event_queue.empty()  # noqa: SLF001
+            if mode == "recoverable":
+                assert revived_watches == [watch]
+                assert observer.emitter_states[watch] is EmitterState.RUNNING
+                assert observer.is_healthy() is True
+                assert handler.errors[0][3] is True
+            else:
+                assert observer.emitter_states[watch] is EmitterState.FAILED
+                assert observer.is_healthy() is False
+                assert watch in observer.exceptions
+                assert handler.errors[0][3] is False
+        finally:
+            await observer.stop(drain=True)
+        assert not any(t.name == "watchdog-supervisor" for t in threading.enumerate())
+
+        if mode == "recoverable":
+            # Restartable after quiescing supervisor.
+            observer.schedule(handler, "/async-share-2")
+            await observer.start()
+            try:
+                assert observer.is_healthy() is True
+            finally:
+                await observer.stop()
+            assert not any(t.name == "watchdog-supervisor" for t in threading.enumerate())
+
+    if mode == "no-handler":
+        caplog.set_level(logging.ERROR)
+    asyncio.run(run())
+    if mode == "no-handler":
+        assert any("Unhandled emitter error" in rec.message for rec in caplog.records)
+
+
+@pytest.mark.parametrize("mode", ["revives", "exhausts", "retry-start-fails"])
+def test_awatch_restart_policy(tmp_path: Path, mode: str) -> None:
+    from watchdog.events import EventsLostEvent
+    from watchdog.utils.supervisor import RestartPolicy
+
+    lock = threading.Lock()
+    starts = 0
+    attempts = 0
+
+    class ModeEmitter(EventEmitter):
+        def start(self) -> None:
+            nonlocal starts
+            with lock:
+                starts += 1
+                current = starts
+            if mode == "retry-start-fails" and current == 2:
+                error = PermissionError("denied on retry")
+                raise error
+            super().start()
+
+        def queue_events(self, timeout: Seconds) -> None:
+            nonlocal attempts
+            with lock:
+                attempts += 1
+                current = attempts
+            if current == 1 or mode == "retry-start-fails":
+                raise ConnectionResetError("transient")
+            if mode == "exhausts":
+                raise TimeoutError("still failing")
+            self.stopped_event.wait(timeout)
+
+    class ModeObserver(BaseObserver):
+        def __init__(self, *, timeout: Seconds = 1.0, restart_policy: RestartPolicy | None = None) -> None:
+            super().__init__(ModeEmitter, timeout=timeout, restart_policy=restart_policy)
+
+    async def run() -> None:
+        policy = RestartPolicy(
+            initial_delay=0.01,
+            max_delay=0.02,
+            max_retries=1 if mode == "exhausts" else 3,
+        )
+        async with (
+            asyncio.timeout(5.0),
+            awatch(tmp_path, observer_class=ModeObserver, timeout=0.05, restart_policy=policy) as evs,
+        ):
+            if mode == "revives":
+                event = await evs.__anext__()
+                assert isinstance(event, EventsLostEvent)
+                assert evs._observer is not None  # noqa: SLF001
+                assert evs._observer.event_queue.empty()  # noqa: SLF001
+            else:
+                async for _event in evs:
+                    pass
+
+    if mode == "revives":
+        asyncio.run(run())
+    elif mode == "exhausts":
+        with pytest.raises(TimeoutError, match="still failing"):
+            asyncio.run(run())
+        with lock:
+            assert attempts == 2
+    else:
+        with pytest.raises(PermissionError, match="denied on retry"):
+            asyncio.run(run())
+    assert not any(t.name == "watchdog-supervisor" for t in threading.enumerate())
