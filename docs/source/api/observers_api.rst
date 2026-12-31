@@ -17,6 +17,12 @@
        :members:
        :show-inheritance:
 
+    Protocols
+    ---------
+    .. autoclass:: EventSink
+       :members:
+       :show-inheritance:
+
     Classes
     -------
     .. autoclass:: EventEmitter

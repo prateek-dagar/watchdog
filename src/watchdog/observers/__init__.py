@@ -89,4 +89,10 @@ def _get_observer_cls() -> ObserverType:
 
 Observer = _get_observer_cls()
 
-__all__ = ["Observer"]
+from watchdog.observers.async_api import (  # noqa: E402
+    AsyncFileSystemEventHandler,
+    AsyncObserver,
+    awatch,
+)
+
+__all__ = ["AsyncFileSystemEventHandler", "AsyncObserver", "Observer", "awatch"]

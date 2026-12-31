@@ -62,7 +62,7 @@ from watchdog.observers.api import DEFAULT_EMITTER_TIMEOUT, DEFAULT_OBSERVER_TIM
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from watchdog.observers.api import EventQueue, ObservedWatch
+    from watchdog.observers.api import EventSink, ObservedWatch
     from watchdog.utils import Seconds
 
 logger = logging.getLogger(__name__)
@@ -189,7 +189,7 @@ class FSEventsEmitter(EventEmitter):
 
     def __init__(
         self,
-        event_queue: EventQueue,
+        event_queue: EventSink,
         watch: ObservedWatch,
         *,
         timeout: Seconds = DEFAULT_EMITTER_TIMEOUT,
